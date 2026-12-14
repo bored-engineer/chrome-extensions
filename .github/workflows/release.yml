@@ -10,10 +10,10 @@ on:
         default: false
 jobs:
   release:
-    # ubuntu-slim is a 1 vCPU runner with a hard 15 minute job limit; the whole
-    # run takes ~6 minutes as the fetching is network bound and decoded
-    # straight into compressed tarballs.
-    runs-on: ubuntu-slim
+    # The whole run is one job: fetching is network bound and decoded straight
+    # into compressed tarballs. ubuntu-slim (1 vCPU, 15 minute limit) was tried
+    # but a run took ~13 minutes, too close to the limit.
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     name: Generate Release
@@ -60,7 +60,7 @@ jobs:
           awk -F/ '{ print substr($6, 0, 32) }' ./urls.txt | sort -u > ./extensions.txt
       - name: Fetch and Decode Details
         env:
-          CONCURRENCY: 32
+          CONCURRENCY: 64
         run: |
           python decode.py scrape --bz2 release < ./extensions.txt
           mv manifests-release.tar.bz2 manifests.tar.bz2
