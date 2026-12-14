@@ -9,7 +9,9 @@ extension IDs per request, so no CRX download is needed.
 Usage:
     decode.py fetch ID [ID...]             print the raw response for the IDs
     decode.py decode SUFFIX FILE [FILE...] decode raw responses into tarballs
-    decode.py scrape SUFFIX < ids.txt      fetch + decode every ID on stdin
+    decode.py scrape [--bz2] SUFFIX < ids.txt
+                                           fetch + decode every ID on stdin (CONCURRENCY=N env
+                                           sets parallel requests); --bz2 writes .tar.bz2 directly
 
 Both `decode` and `scrape` write `manifests-SUFFIX.tar` (manifest.json as
 served) and `details-SUFFIX.tar` (every identified store field, as JSON).
@@ -23,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from io import BytesIO
 from itertools import islice
+from os import environ
 from json import JSONDecoder, dumps, loads
 from sys import argv, stderr, stdin
 from tarfile import open as tar_open, TarFile, TarInfo
@@ -44,7 +47,7 @@ USER_AGENT = "https://github.com/bored-engineer/chrome-extensions"
 
 # Extensions requested per RPC (each response is ~50-100KB per extension)
 BATCH_SIZE = 40
-CONCURRENCY = 10
+CONCURRENCY = int(environ.get("CONCURRENCY", "10"))
 RETRIES = 5
 
 # Data categories in the "Privacy" section (item[7]), as displayed by the store.
@@ -243,9 +246,12 @@ def addfile(tar: TarFile, filename: str, contents: str):
 class Writer:
     """Writes decoded items into the manifests/details tarballs, tracking counts."""
 
-    def __init__(self, suffix: str):
-        self.manifests = tar_open(f"manifests-{suffix}.tar", "w")
-        self.details = tar_open(f"details-{suffix}.tar", "w")
+    def __init__(self, suffix: str, bz2: bool = False):
+        # Compressing while writing (the C codec releases the GIL) overlaps
+        # with the fetching threads and avoids a separate bzip2 pass
+        mode, ext = ("w:bz2", "tar.bz2") if bz2 else ("w", "tar")
+        self.manifests = tar_open(f"manifests-{suffix}.{ext}", mode)
+        self.details = tar_open(f"details-{suffix}.{ext}", mode)
         self.decoded = self.removed = self.unknown = self.errors = self.no_manifest = 0
 
     def write(self, item: List[Any]):
@@ -330,9 +336,9 @@ def resolve(ids: List[str]) -> Tuple[List[List[Any]], List[Optional[int]], List[
     return items, codes, pending
 
 
-def scrape(suffix: str, ids: Iterable[str]):
+def scrape(suffix: str, ids: Iterable[str], bz2: bool = False):
     """Fetch every ID (batched, concurrently) and decode straight into tarballs."""
-    writer = Writer(suffix)
+    writer = Writer(suffix, bz2)
     total = unresolved = 0
     with ThreadPoolExecutor(CONCURRENCY) as pool:
         # Keep a bounded window of in-flight batches so responses (several MB
@@ -360,7 +366,10 @@ if __name__ == "__main__":
         print(fetch(argv[2:]))
     elif len(argv) >= 4 and argv[1] == "decode":
         decode(argv[2], argv[3:])
-    elif len(argv) == 3 and argv[1] == "scrape":
-        scrape(argv[2], (line.strip() for line in stdin if line.strip()))
+    elif len(argv) in (3, 4) and argv[1] == "scrape":
+        # decode.py scrape [--bz2] SUFFIX
+        flags = [a for a in argv[2:] if a.startswith("--")]
+        names = [a for a in argv[2:] if not a.startswith("--")]
+        scrape(names[0], (line.strip() for line in stdin if line.strip()), bz2="--bz2" in flags)
     else:
         raise SystemExit(__doc__)

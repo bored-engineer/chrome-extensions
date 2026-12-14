@@ -3,11 +3,26 @@ on:
   schedule:
     - cron: '0 0 * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build everything but skip creating the release
+        type: boolean
+        default: false
 jobs:
-  sitemaps:
-    runs-on: ubuntu-latest
-    name: Fetch Sitemaps
+  release:
+    # ubuntu-slim is a 1 vCPU runner with a hard 15 minute job limit; the whole
+    # run takes ~6 minutes as the fetching is network bound and decoded
+    # straight into compressed tarballs.
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+    name: Generate Release
     steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Fetch Sitemap Index
         run: |
           wget \
@@ -26,18 +41,16 @@ jobs:
         run: |
           sort --random-sort ./sitemapindex.txt |
           grep -v "&hl=" |
-          parallel \
+          xargs \
             --max-procs 10 \
-            --max-replace-args 100 \
-            --pipe \
-            "wget \
+            --max-args 100 \
+            wget \
               --no-verbose \
               --tries 3 \
               --waitretry 10 \
               --retry-on-http-error 500,503 \
-              --user-agent '${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}' \
-              --directory-prefix . \
-              --input-file -"
+              --user-agent "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              --directory-prefix .
       - name: Extract URLs
         run: |
           grep -F '<loc>' "sitemap?"* | 
@@ -45,81 +58,21 @@ jobs:
       - name: Extract Extensions
         run: |
           awk -F/ '{ print substr($6, 0, 32) }' ./urls.txt | sort -u > ./extensions.txt
-      - name: Upload Sitemaps
-        uses: actions/upload-artifact@v4
-        with:
-          name: sitemaps
-          path: "*.txt"
-          if-no-files-found: error
-          retention-days: 1
-  details:
-    runs-on: ubuntu-latest
-    needs: sitemaps
-    name: Fetch Details (${{ matrix.prefix }})
-    strategy:
-      max-parallel: 16
-      matrix:
-        prefix: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p']
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Download Sitemaps
-        uses: actions/download-artifact@v4
-        with:
-          name: sitemaps
-          path: sitemaps
       - name: Fetch and Decode Details
+        env:
+          CONCURRENCY: 32
         run: |
-          grep "^${{ matrix.prefix }}" ./sitemaps/extensions.txt |
-            python decode.py scrape "${{ matrix.prefix }}"
-      - name: Upload Details
-        uses: actions/upload-artifact@v4
-        with:
-          name: "details-${{ matrix.prefix }}"
-          path: "*.tar"
-          if-no-files-found: error
-          retention-days: 1
-  release:
-    runs-on: ubuntu-latest
-    needs: details
-    name: Release
-    permissions:
-      contents: write
-    steps:
-      - name: Download Sitemaps
-        uses: actions/download-artifact@v4
-        with:
-          name: sitemaps
-          path: sitemaps
+          python decode.py scrape --bz2 release < ./extensions.txt
+          mv manifests-release.tar.bz2 manifests.tar.bz2
+          mv details-release.tar.bz2 details.tar.bz2
       - name: Compress Sitemaps
-        working-directory: sitemaps
         run: |
-          tar -cvjSf ../sitemaps.tar.bz2 *.txt
-      - name: Download Details
-        uses: actions/download-artifact@v4
-        with:
-          path: details
-          pattern: details-*
-          merge-multiple: true
-      - name: Concatenate Manifests
-        run: |
-          ls -1 details/manifests-*.tar | xargs -n1 tar --concatenate --file manifests.tar
-      - name: Compress Manifests
-        run: |
-          bzip2 manifests.tar
-      - name: Concatenate Details
-        run: |
-          ls -1 details/details-*.tar | xargs -n1 tar --concatenate --file details.tar
-      - name: Compress Details
-        run: |
-          bzip2 details.tar
+          tar -cvjSf sitemaps.tar.bz2 *.txt
       - name: Generate Tag
         id: tag
         run: echo "date=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
       - name: Create Release
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -129,6 +82,7 @@ jobs:
             --notes "Action URL: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             "${{ steps.tag.outputs.date }}"
       - name: Upload Artifacts
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
